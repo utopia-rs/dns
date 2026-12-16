@@ -5,11 +5,11 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use serde_json::Value;
-use utopia_validators::{Error as ValidatorError, Input, Type, Validator, Verdict};
+use utopia_validators::object::{Error as ValidatorError, Input, Type, Validator, Verdict};
 
 use crate::Error;
 use crate::client::Client;
-use crate::message::{Message, Question, Record, domain};
+use crate::message::{Message, Question, RCODE_NOERROR, RCODE_NXDOMAIN, Record, domain};
 
 /// A record owner name: labels of letters, digits and hyphens (not at
 /// either end), a leading `*` wildcard label, `@` for the zone apex, and a
@@ -209,6 +209,7 @@ pub struct Dns {
     target: String,
     ty: u16,
     server: String,
+    udp_retry: bool,
     port: u16,
 }
 
@@ -238,8 +239,13 @@ impl DnsCheck {
     }
 }
 
-const FAILURE_REASON_QUERY: &str = "DNS query failed.";
 const FAILURE_REASON_INTERNAL: &str = "Internal error occurred.";
+
+/// Seconds per query; kept short because verification runs several
+/// queries per request.
+///
+/// PHP: `DNS::TIMEOUT`.
+const TIMEOUT: Duration = Duration::from_secs(3);
 
 impl Dns {
     /// The default resolver.
@@ -250,7 +256,14 @@ impl Dns {
     ///
     /// PHP: `new DNS($target, $type, $dnsServer)`.
     pub fn new(target: &str, ty: u16, server: &str) -> Dns {
-        Dns { target: target.to_owned(), ty, server: server.to_owned(), port: 53 }
+        Dns { target: target.to_owned(), ty, server: server.to_owned(), port: 53, udp_retry: false }
+    }
+
+    /// Send an unanswered UDP query once more, with a fresh receive timeout.
+    /// Off by default. A reply, including a negative answer, ends the wait.
+    pub fn with_udp_retry(mut self, enabled: bool) -> Self {
+        self.udp_retry = enabled;
+        self
     }
 
     /// The validator asking the server on another port.
@@ -261,8 +274,9 @@ impl Dns {
 
     /// Checks `value` (a domain); `None` is what PHP calls a non-string value.
     ///
-    /// Fails with [`Error::Exception`] when the server is not an IP address,
-    /// and with `utopia_domains`' error for a `CAA` domain it cannot parse.
+    /// A server that is not an IP address, like any failed query, makes the
+    /// check invalid with the reason `DNS <type> query to <server> failed.`.
+    /// Fails with `utopia_domains`' error for a `CAA` domain it cannot parse.
     ///
     /// PHP: `isValid()`.
     pub async fn check(&self, value: Option<&str>) -> Result<DnsCheck, Error> {
@@ -279,15 +293,35 @@ impl Dns {
         }
     }
 
+    /// Queries the resolver for records of the validated type.
+    ///
+    /// PHP: `query()` (private).
+    async fn query(&self, value: &str) -> Result<Vec<Record>, Error> {
+        let client = Client::new(&self.server, self.port, TIMEOUT, false)?.with_udp_retry(self.udp_retry);
+        let query = Message::query(Question::new(value, self.ty), None, true);
+        let mut response = client.query(&query).await?;
+        // A truncated answer may be missing the record being validated.
+        if response.header().truncated {
+            response = Client::new(&self.server, self.port, TIMEOUT, true)?.query(&query).await?;
+        }
+        // Only these two mean the name was looked up; anything else says nothing about its records.
+        let code = response.header().response_code;
+        if code != RCODE_NOERROR && code != RCODE_NXDOMAIN {
+            return Err(Error::exception(format!("DNS query failed with response code {code}.")));
+        }
+        // Some DNS servers return all records, not only the type asked for,
+        // likely when no records of that type are found.
+        Ok(response.answers().iter().filter(|r| r.ty() == self.ty).cloned().collect())
+    }
+
     async fn check_once(&self, value: &str) -> Result<Step, Error> {
         let mut check = DnsCheck { value: value.to_owned(), ..DnsCheck::default() };
-        let client = Client::new(&self.server, self.port, Duration::from_secs(5), false)?;
-        let query = Message::query(Question::new(value, self.ty), None, true);
-        let answers = match client.query(&query).await {
-            Ok(response) => response.answers().iter().filter(|r| r.ty() == self.ty).cloned().collect::<Vec<Record>>(),
+        let answers = match self.query(value).await {
+            Ok(answers) => answers,
             Err(Error::Value(message)) => return Err(Error::Value(message)),
             Err(_) => {
-                check.reason = FAILURE_REASON_QUERY.to_owned();
+                let ty = Record::type_code_to_name(self.ty).map_or_else(|| self.ty.to_string(), str::to_owned);
+                check.reason = format!("DNS {ty} query to {} failed.", self.server);
                 return Ok(Step::Done(check));
             }
         };

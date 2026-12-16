@@ -1,4 +1,4 @@
-A DNS server receives small binary packets, decodes a question, finds the records that answer it and sends an encoded response back, over UDP, TCP or HTTPS. This library covers each step: the message codec, zones and zone files, resolvers, a server on Tokio, a client, and validators for what users type into DNS settings. This guide covers the common tasks.
+A DNS server receives small binary packets, decodes a question, finds the records that answer it and sends an encoded response back, over UDP, TCP or HTTPS. This library covers each step: the message codec, zones and zone files, resolvers, a server on Network, a client, and validators for what users type into DNS settings. This guide covers the common tasks.
 
 ## Encode and decode messages
 
@@ -112,14 +112,14 @@ echo strtok(File::export($zone, includeComments: false), "\n"), "\n"; // $ORIGIN
 
 ## Serve
 
-A `Server` answers with a resolver; the Tokio adapter listens on UDP, TCP and DNS over HTTPS. `Handler::handle` is what the adapter calls for each packet, so a server can be tried without sockets.
+A `Server` answers with a resolver; the `Network` adapter listens on UDP, TCP and DNS over HTTPS. `Handler::handle` is what the adapter calls for each packet, so a server can be tried without sockets.
 
 ```
 use utopia_dns::message::{Message, Question, Record};
 use utopia_dns::resolver::Memory;
 use utopia_dns::{Handler, Protocol, Server, Zone};
 
-# tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+# utopia_async::Builder::current_thread().build().unwrap().block_on(async {
 let zone = Zone::new(
     "example.test",
     vec![Record::new("www.example.test", Record::TYPE_TXT).with_ttl(60).with_rdata("hello")],
@@ -161,7 +161,7 @@ echo $response->answers[0]->rdata, "\n"; // hello
 use serde_json::json;
 use utopia_dns::message::Record;
 use utopia_dns::validator::{Caa, Name};
-use utopia_validators::Validator;
+use utopia_validators::object::Validator;
 
 assert!(Name::new(Some(Record::TYPE_TXT)).is_valid(&json!("_dmarc.example.com")));
 assert!(!Name::new(Some(Record::TYPE_A)).is_valid(&json!("_dmarc.example.com")));
@@ -179,3 +179,11 @@ var_dump((new Name(Record::TYPE_A))->isValid('_dmarc.example.com'));   // bool(f
 var_dump((new CAA())->isValid('0 issue "letsencrypt.org"'));            // bool(true)
 var_dump((new CAA())->isValid('256 issue "letsencrypt.org"'));          // bool(false)
 ```
+
+## Retry an unanswered UDP query
+
+`Client::new` and `validator::Dns::new` send each UDP query once by default.
+Use `.with_udp_retry(true)` to allow a second attempt if the first receive
+times out or fails. The client sends the same packet on the same socket and
+starts a fresh receive timeout. A reply ends the wait, even for NXDOMAIN.
+TCP and the fallback to TCP on truncation are unchanged.
